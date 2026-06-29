@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+#
+# conductor - an orchestrator for a crew of coding agents.
+#
+# You give conductor work; it fans the work out across isolated git
+# worktrees and tmux windows, runs one coding agent per task, and can
+# route each change through a validation gate. You manage one thing
+# (the conductor session) instead of babysitting ten agent sessions.
+#
+# Composes with two optional sibling tools when they are on PATH:
+#   - wt-pool   : worktree provisioning (falls back to `git worktree add`)
+#   - guardrail : validation pipeline   (falls back to: no validation)
+#
+# Targets macOS default bash 3.2. No bashisms newer than 3.2.
+#
+# Author: David Chung
+# License: MIT
+
+VERSION="0.1.0"
+SESSION="conductor"
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+log()  { printf 'conductor: %s\n' "$*" >&2; }
+warn() { printf 'conductor: warning: %s\n' "$*" >&2; }
+err()  { printf 'conductor: error: %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+require_tmux() {
+  have tmux || die "tmux is required but was not found on PATH.
+  Install it first (macOS: 'brew install tmux'), then re-run conductor."
+}
+
+# Quote a string so it survives being re-parsed by bash inside a tmux pane.
+shell_quote() { printf '%q' "$1"; }
+
+# Absolute path of an existing directory; otherwise echo input unchanged.
+abspath() {
+  if [ -d "$1" ]; then
+    ( cd "$1" 2>/dev/null && pwd )
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+is_git_repo() {
+  git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1
+}
+
+# Turn an arbitrary string into a short, filesystem/branch-safe slug.
+slugify() {
+  local s
+  s="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-')"
+  s="${s#-}"
+  s="${s%-}"
+  s="$(printf '%s' "$s" | cut -c1-32)"
+  s="${s%-}"
+  [ -n "$s" ] || s="task"
+  printf '%s' "$s"
+}
+
+make_window_name() {
+  local n
+  n="$(printf '%s-%s' "$1" "$2" | tr -cs 'a-zA-Z0-9._-' '-' | cut -c1-40)"
+  n="${n%-}"
+  printf '%s' "$n"
+}
+
+# ---------------------------------------------------------------------------
+# tmux session
+# ---------------------------------------------------------------------------
+
+ensure_session() {
+  require_tmux
+  if ! tmux has-session -t "$SESSION" 2>/dev/null; then
+    tmux new-session -d -s "$SESSION" -n "$SESSION" \
+      || die "could not create tmux session '$SESSION'"
+    log "created tmux session '$SESSION' (attach with: tmux attach -t $SESSION)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Worktree provisioning: prefer wt-pool, fall back to git worktree add.
+#
+# Assumed wt-pool contract (best effort): `wt-pool add <branch>` run inside
+# the repo provisions a worktree and prints its path on stdout. We read the
+# last line of stdout and use it only if it is a real directory; otherwise we
+# transparently fall back to `git worktree add`. This keeps conductor working
+# whatever wt-pool's exact interface turns out to be.
+# ---------------------------------------------------------------------------
+
+create_worktree() {
+  local repo="$1" branch="$2"
+  local name base path out cand
+  name="$(basename "$repo")"
+
+  if have wt-pool; then
+    if out="$( cd "$repo" 2>/dev/null && wt-pool add "$branch" 2>/dev/null )"; then
+      cand="$(printf '%s\n' "$out" | tail -n 1)"
+      if [ -n "$cand" ] && [ -d "$cand" ]; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    fi
+    warn "wt-pool present but did not yield a usable worktree; using git worktree add"
+  fi
+
+  base="$(dirname "$repo")/.conductor-worktrees/$name"
+  mkdir -p "$base" || return 1
+  path="$base/${branch##*/}"
+  if [ -e "$path" ]; then
+    path="${path}-$RANDOM"
+  fi
+
+  if git -C "$repo" worktree add -b "$branch" "$path" >/dev/null 2>&1; then
+    printf '%s\n' "$path"
+    return 0
+  fi
+  # Branch may already exist; retry without -b.
+  if git -C "$repo" worktree add "$path" >/dev/null 2>&1; then
+    printf '%s\n' "$path"
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Command construction for the agent pane.
+# ---------------------------------------------------------------------------
+
+detect_agent() {
+  if have claude; then
+    printf 'claude'
+  elif have codex; then
+    printf 'codex'
+  else
+    printf ''
+  fi
+}
+
+# Build the full command line that runs inside the new tmux window:
+#   <agent> "<task>"  [ ; guardrail run --gate <gate> ]
+build_window_cmd() {
+  local task="$1" gate="$2"
+  local agent main cmd qtask
+  qtask="$(shell_quote "$task")"
+  agent="$(detect_agent)"
+
+  if [ -n "$agent" ]; then
+    main="$agent $qtask"
+  else
+    main="echo $(shell_quote "conductor: no agent CLI (claude/codex) found on PATH. Run your agent here. Task: $task")"
+  fi
+
+  cmd="$main"
+  if [ -n "$gate" ]; then
+    if have guardrail; then
+      cmd="$cmd ; guardrail run --gate $gate"
+    else
+      cmd="$cmd ; echo $(shell_quote "conductor: guardrail not found; skipped --gate $gate validation")"
+    fi
+  fi
+  printf '%s' "$cmd"
+}
+
+# ---------------------------------------------------------------------------
+# Core: provision a worktree + window + agent for one task in one repo.
+# ---------------------------------------------------------------------------
+
+run_task() {
+  local repo="$1" task="$2" gate="$3"
+  repo="$(abspath "$repo")"
+  is_git_repo "$repo" || die "not a git repository: $repo"
+
+  ensure_session
+
+  local slug stamp branch repo_name wname wt cmd wid
+  slug="$(slugify "$task")"
+  stamp="$(date +%H%M%S)"
+  branch="conductor/${slug}-${stamp}-$RANDOM"
+  repo_name="$(basename "$repo")"
+  wname="$(make_window_name "$repo_name" "$slug")"
+
+  wt="$(create_worktree "$repo" "$branch")" \
+    || die "failed to create a worktree for $repo"
+
+  cmd="$(build_window_cmd "$task" "$gate")"
+
+  # Trailing colon targets the session (next free index), not a fixed window.
+  wid="$(tmux new-window -P -F '#{window_id}' -t "${SESSION}:" -n "$wname" -c "$wt")" \
+    || die "failed to open tmux window for $repo"
+  tmux send-keys -t "$wid" "$cmd" C-m
+
+  log "launched [$wname] repo=$repo_name worktree=$wt gate=${gate:-none}"
+}
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+cmd_task() {
+  local task="" repo="" gate=""
+  task="${1:-}"
+  [ $# -gt 0 ] && shift
+  [ -n "$task" ] || die "task description required.  Usage: conductor task \"<description>\" [--repo PATH] [--gate pr|local]"
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo)   repo="${2:-}";  [ $# -gt 1 ] && shift 2 || shift ;;
+      --repo=*) repo="${1#--repo=}"; shift ;;
+      --gate)   gate="${2:-}";  [ $# -gt 1 ] && shift 2 || shift ;;
+      --gate=*) gate="${1#--gate=}"; shift ;;
+      *) die "unknown option for 'task': $1" ;;
+    esac
+  done
+
+  [ -n "$repo" ] || repo="$(pwd)"
+  case "$gate" in
+    ""|pr|local) ;;
+    *) die "invalid --gate '$gate' (expected: pr or local)" ;;
+  esac
+
+  run_task "$repo" "$task" "$gate"
+}
+
+cmd_fanout() {
+  local task=""
+  task="${1:-}"
+  [ $# -gt 0 ] && shift
+  [ -n "$task" ] || die "fanout requires a task.  Usage: conductor fanout \"<task>\" <target1> [<target2> ...]"
+  [ $# -ge 1 ] || die "fanout requires at least one target repo path"
+
+  require_tmux
+  local t count=0 abs
+  for t in "$@"; do
+    abs="$(abspath "$t")"
+    if is_git_repo "$abs"; then
+      run_task "$abs" "$task" ""
+      count=$((count + 1))
+    else
+      warn "skipping target (not a git repo): $t"
+    fi
+  done
+  log "fanout launched $count task(s) in parallel across tmux windows"
+}
+
+cmd_status() {
+  require_tmux
+  if ! tmux has-session -t "$SESSION" 2>/dev/null; then
+    printf "conductor: no '%s' tmux session yet (no tasks running)\n" "$SESSION"
+    return 0
+  fi
+  printf "conductor session '%s':\n" "$SESSION"
+  tmux list-windows -t "$SESSION" \
+    -F '  #{window_index}: #{window_name}  [#{window_panes} pane(s)]  cmd=#{pane_current_command}  #{?window_active,(active),}'
+}
+
+usage() {
+  cat <<EOF
+conductor v$VERSION - orchestrate a crew of coding agents
+
+USAGE
+  conductor task "<description>" [--repo PATH] [--gate pr|local]
+  conductor fanout "<task>" <target1> [<target2> ...]
+  conductor status
+  conductor help
+
+COMMANDS
+  task     Provision a fresh worktree + tmux window for one task in one repo
+           and launch a coding agent seeded with the task description.
+             --repo PATH   repo to work in (default: current directory)
+             --gate pr     after the agent, run: guardrail run --gate pr
+             --gate local  after the agent, run: guardrail run --gate local
+
+  fanout   Run the same task across multiple target repos in parallel,
+           one tmux window each.
+
+  status   List the windows in the '$SESSION' tmux session and their state.
+
+  help     Show this help.
+
+COMPOSES WITH (optional, auto-detected on PATH)
+  wt-pool    worktree provisioning   (fallback: git worktree add)
+  guardrail  validation pipeline     (fallback: validation skipped)
+
+REQUIRES
+  tmux, git, and a coding agent CLI (claude, or codex as fallback).
+
+Attach to the crew:  tmux attach -t $SESSION
+
+Natural-language decomposition (turn one request into N tasks automatically)
+is a ROADMAP feature and is NOT implemented yet. Use explicit 'fanout' today.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+main() {
+  local sub="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$sub" in
+    task)            cmd_task "$@" ;;
+    fanout)          cmd_fanout "$@" ;;
+    status)          cmd_status ;;
+    help|-h|--help)  usage ;;
+    version|-v|--version) printf 'conductor v%s\n' "$VERSION" ;;
+    *) err "unknown command: $sub"; echo >&2; usage >&2; exit 1 ;;
+  esac
+}
+
+main "$@"
